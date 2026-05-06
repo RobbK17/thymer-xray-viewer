@@ -1,7 +1,7 @@
-//Xray Viewer - v1.04
+//Xray Viewer - v1.05
 // Show structure of a record in a panel or create a record with its contents
 
-const XCOPY_VERSION = "2025-02-link-display";
+const XCOPY_VERSION = "2025-05-display-resolver";
 
 class Plugin extends AppPlugin {
   onLoad() {
@@ -170,6 +170,118 @@ class Plugin extends AppPlugin {
     return t === "linkbtn" || t === "link" || t === "linkobj" || t === "ref" || t === "mention";
   }
 
+  /**
+   * Inline title / URL from structured segment payloads (linkobj {link,title}, ref {guid,title?}, etc.).
+   */
+  _pickDisplayStringFromLinkObject(obj) {
+    if (!obj || typeof obj !== "object") return null;
+    const cand =
+      (typeof obj.title === "string" && obj.title.trim()) ||
+      (typeof obj.name === "string" && obj.name.trim()) ||
+      (typeof obj.displayName === "string" && obj.displayName.trim()) ||
+      (typeof obj.label === "string" && obj.label.trim()) ||
+      (typeof obj.linkText === "string" && obj.linkText.trim()) ||
+      (typeof obj.text === "string" && obj.text.trim());
+    if (cand && !this._looksLikeId(cand)) return cand;
+    const url =
+      (typeof obj.link === "string" && obj.link.trim()) ||
+      (typeof obj.url === "string" && obj.url.trim()) ||
+      (typeof obj.href === "string" && obj.href.trim());
+    if (url && !this._looksLikeId(url)) return url;
+    return null;
+  }
+
+  /** Plain snippet from one segment for previews (never "[object Object]"). */
+  _segmentToPlainSnippet(seg) {
+    if (!seg || typeof seg !== "object") return "";
+    if (typeof seg.text === "string") return seg.text;
+    if (seg.text && typeof seg.text === "object") {
+      const fromObj = this._pickDisplayStringFromLinkObject(seg.text);
+      if (fromObj) return fromObj;
+    }
+    const cand =
+      (typeof seg.label === "string" && seg.label) ||
+      (typeof seg.title === "string" && seg.title) ||
+      (seg.obj && (seg.obj.displayName || seg.obj.title || seg.obj.name || seg.obj.url || seg.obj.href || seg.obj.link));
+    return typeof cand === "string" ? cand : "";
+  }
+
+  /** Build guid → resolved record info (or null); dedupes concurrent resolves per guid. */
+  async _buildGuidRecordInfoCache(guids) {
+    const cache = new Map();
+    const inflight = new Map();
+    const resolveOne = async (g) => {
+      const key = String(g);
+      if (cache.has(key)) return cache.get(key);
+      if (inflight.has(key)) return inflight.get(key);
+      const p = this._resolveGuidToRecordInfo(key).then((info) => {
+        cache.set(key, info);
+        inflight.delete(key);
+        return info;
+      });
+      inflight.set(key, p);
+      return p;
+    };
+    await Promise.all([...guids].map((g) => resolveOne(g)));
+    return cache;
+  }
+
+  async _prefillGuidTitleCacheForLines(items) {
+    const guids = new Set();
+    for (const it of items || []) {
+      if (!this._isLinkLikeLine(it?.type)) continue;
+      const id = this._extractLinkTargetId(it.segments, it.props);
+      if (id) guids.add(String(id));
+    }
+    return this._buildGuidRecordInfoCache(guids);
+  }
+
+  /**
+   * Unified link-line display for UI (structure panel). Uses local caches per render pass.
+   */
+  async _resolveLinkLineDisplayAsync(lineItem, options) {
+    const maxLen = options?.maxPreviewLen ?? 60;
+    const cache = options.guidCache;
+    const type = String(lineItem?.type || "").toLowerCase();
+    const segments = Array.isArray(lineItem?.segments) ? lineItem.segments : [];
+    const props = lineItem?.props && typeof lineItem.props === "object" ? lineItem.props : null;
+
+    if (!this._isLinkLikeLine(type)) {
+      const plain = segments.map((s) => this._segmentToPlainSnippet(s)).join("").trim();
+      return plain.length > maxLen ? plain.slice(0, maxLen) + "…" : plain;
+    }
+
+    const inline =
+      this._extractLinkTextFromLine(type, segments, props) ||
+      this._extractAnyDisplayText(segments, props);
+    if (inline && !this._looksLikeId(inline)) {
+      return inline.length > maxLen ? inline.slice(0, maxLen) + "…" : inline;
+    }
+
+    const targetId = this._extractLinkTargetId(segments, props);
+    if (targetId) {
+      let info = cache?.get(String(targetId));
+      if (info === undefined && cache) {
+        info = await this._resolveGuidToRecordInfo(String(targetId));
+        cache.set(String(targetId), info);
+      }
+      if (info?.name && !this._looksLikeId(info.name)) {
+        const display = info.collectionName ? `${info.name} (${info.collectionName})` : info.name;
+        return display.length > maxLen ? display.slice(0, maxLen) + "…" : display;
+      }
+    }
+
+    const joined = segments.map((s) => this._segmentToPlainSnippet(s)).join("").trim();
+    if (joined && !this._looksLikeId(joined)) {
+      return joined.length > maxLen ? joined.slice(0, maxLen) + "…" : joined;
+    }
+
+    const raw = targetId || joined;
+    if (!raw) return "";
+    const s = String(raw);
+    return s.length > maxLen ? s.slice(0, maxLen) + "…" : s;
+  }
+
   escapeHtml(s) {
     if (s == null) return "";
     const div = document.createElement("div");
@@ -214,18 +326,24 @@ class Plugin extends AppPlugin {
         const isLinkLike = this._isLinkLikeLine(itemType);
 
         let pointsHere = false;
-        if (isLinkLike && extractGuid(props) === target) pointsHere = true;
+        const guidFromProps =
+          extractGuid(props) ||
+          (props?.text && typeof props.text === "object" ? extractGuid(props.text) : null);
+        if (isLinkLike && guidFromProps === target) pointsHere = true;
         if (!pointsHere) {
           pointsHere = segments.some((seg) => {
             if (!seg || typeof seg !== "object") return false;
             const t = String(seg.type || "").toLowerCase();
             if (!this._isLinkLikeLine(t)) return false;
-            return extractGuid(seg) === target;
+            const gid =
+              extractGuid(seg) ||
+              (seg.text && typeof seg.text === "object" ? extractGuid(seg.text) : null);
+            return gid === target;
           });
         }
         if (pointsHere) {
           const docName = typeof doc.getName === "function" ? doc.getName() : (doc.name ?? "Untitled");
-          const preview = segments.map((s) => (s && s.text ? s.text : "")).join("").trim().slice(0, 50);
+          const preview = segments.map((s) => this._segmentToPlainSnippet(s)).join("").trim().slice(0, 50);
           if (!seenDocs.has(docGuid)) {
             seenDocs.add(docGuid);
             result.push({
@@ -307,32 +425,17 @@ class Plugin extends AppPlugin {
         if (id) linkTargetGuids.add(id);
       }
     }
-    const resolvedByGuid = {};
-    if (linkTargetGuids.size > 0) {
-      const results = await Promise.all(
-        [...linkTargetGuids].map(async (g) => ({ g, info: await this._resolveGuidToRecordInfo(g) }))
-      );
-      for (const { g, info } of results) if (info) resolvedByGuid[g] = info;
-    }
+    const guidCache = await this._buildGuidRecordInfoCache(linkTargetGuids);
 
-    const getPreview = (item) => {
-      if (!item.segments || !Array.isArray(item.segments)) return "";
-      const text = item.segments.map((s) => (s && s.text ? s.text : "")).join("").trim();
-      if (this._isLinkLikeLine(item.type)) {
-        const targetId = this._extractLinkTargetId(item.segments, item.props);
-        if (targetId) {
-          const info = resolvedByGuid[targetId];
-          if (info?.name && !this._looksLikeId(info.name)) {
-            const display = info.collectionName ? `${info.name} (${info.collectionName})` : info.name;
-            return display.length > 60 ? display.slice(0, 60) + "…" : display;
-          }
-        }
-        if (text.trim() && !this._looksLikeId(text.trim())) return text.length > 60 ? text.slice(0, 60) + "…" : text;
-        const raw = targetId || text;
-        return raw ? (raw.length > 60 ? raw.slice(0, 60) + "…" : raw) : "";
-      }
-      return text.length > 60 ? text.slice(0, 60) + "…" : text;
-    };
+    const previewPromises = items.map(async (item) => {
+      const text = await this._resolveLinkLineDisplayAsync(item, {
+        guidCache,
+        maxPreviewLen: 60,
+      });
+      return { guid: item.guid, text };
+    });
+    const previewByGuid = {};
+    for (const p of await Promise.all(previewPromises)) previewByGuid[p.guid] = p.text;
 
     const typeInfo = (type) => {
       const map = {
@@ -353,7 +456,7 @@ class Plugin extends AppPlugin {
 
     const renderNode = (item, depth) => {
       const info = typeInfo(item.type);
-      const preview = getPreview(item);
+      const preview = previewByGuid[item.guid] ?? "";
       const children = byParent.get(item.guid) || [];
       const childHtml = children.map((c) => renderNode(c, depth + 1)).join("");
       return '<div class="rsv-node ' + info.class + '" data-depth="' + depth + '"><div class="rsv-node-header"><span class="rsv-icon">' + info.icon + '</span><span class="rsv-type">' + info.label + '</span>' + (preview ? '<span class="rsv-preview">' + this.escapeHtml(preview) + '</span>' : "") + '</div>' + (childHtml ? '<div class="rsv-children">' + childHtml + '</div>' : "") + '</div>';
@@ -426,6 +529,7 @@ class Plugin extends AppPlugin {
   // --------------------------------------------
   async _copyBodyTreeAndAppendBackrefs(src, dst, insertAfterRoot, ctx) {
     const items = await src.getLineItems?.();
+    ctx.guidTitleCache = await this._prefillGuidTitleCacheForLines(Array.isArray(items) ? items : []);
     let lastRootLine = insertAfterRoot || null;
 
     if (!Array.isArray(items) || items.length === 0) {
@@ -476,7 +580,7 @@ class Plugin extends AppPlugin {
 
         const segmentsForCreate = isLinkLike
           ? this._cloneSegmentsRaw(rewritten.segments)
-          : this._cloneSegmentsSafe(rewritten.segments);
+          : this._cloneSegmentsSafe(rewritten.segments, ctx);
 
         const propsForCreate =
           rewritten.props && typeof rewritten.props === "object" ? this._deepClone(rewritten.props) : null;
@@ -670,14 +774,14 @@ class Plugin extends AppPlugin {
     return null;
   }
 
-  _replaceLiteralLinkToken(text, type, segments, props, getRecord, srcLine) {
+  _replaceLiteralLinkToken(text, type, segments, props, getRecord, srcLine, ctx) {
     if (typeof text !== "string" || !text.includes("[link]")) return text;
 
     const fromLine = srcLine ? this._getDisplayTextFromLineItem(srcLine) : null;
     if (fromLine) return text.replace(/\[link\]/g, fromLine);
 
     const targetId = this._extractLinkTargetId(segments, props);
-    const recName = this._getRecordNameFromGuid(targetId, getRecord);
+    const recName = this._getRecordNameFromGuid(targetId, getRecord, ctx);
     if (recName && !this._looksLikeId(recName)) return text.replace(/\[link\]/g, recName);
 
     const linkText = this._extractLinkTextFromLine(type, segments, props);
@@ -695,20 +799,10 @@ class Plugin extends AppPlugin {
     const getRecord = ctx?.getRecord;
 
     const txt = Array.isArray(segments)
-      ? segments
-          .map((s) => {
-            if (!s || typeof s !== "object") return "";
-            const v =
-              (typeof s.text === "string" && s.text.trim()) ||
-              (typeof s.label === "string" && s.label.trim()) ||
-              (typeof s.title === "string" && s.title.trim()) ||
-              (s.obj && (s.obj.displayName || s.obj.title || s.obj.name));
-            return typeof v === "string" ? v : "";
-          })
-          .join("")
+      ? segments.map((s) => this._segmentToPlainSnippet(s)).join("")
       : "";
 
-    let txtFixed = this._replaceLiteralLinkToken(txt, type, segments, props, getRecord, srcLine);
+    let txtFixed = this._replaceLiteralLinkToken(txt, type, segments, props, getRecord, srcLine, ctx);
     if (this._isLinkLikeLine(t) && txtFixed.trim() && this._looksLikeId(txtFixed.trim())) {
       txtFixed = "";
     }
@@ -716,7 +810,7 @@ class Plugin extends AppPlugin {
 
     if (!txtFixed.trim() && this._isLinkLikeLine(t)) {
       const targetId = this._extractLinkTargetId(segments, props);
-      const recName = this._getRecordNameFromGuid(targetId, getRecord);
+      const recName = this._getRecordNameFromGuid(targetId, getRecord, ctx);
       const srcGuid = ctx?.srcGuid;
       const srcName = ctx?.srcName;
       const recNameOk =
@@ -761,38 +855,54 @@ class Plugin extends AppPlugin {
     return this._deepClone(Array.isArray(segments) ? segments : [{ type: "text", text: "" }]);
   }
 
-  _cloneSegmentsSafe(segments) {
+  _cloneSegmentsSafe(segments, ctx) {
     if (!Array.isArray(segments)) return [{ type: "text", text: "" }];
 
     const out = [];
-    for (const seg of segments) out.push(this._sanitizeSegment(seg));
+    for (const seg of segments) out.push(this._sanitizeSegment(seg, ctx));
     return out.length ? out : [{ type: "text", text: "" }];
   }
 
-  _sanitizeSegment(seg) {
+  _sanitizeSegment(seg, ctx) {
     try {
       if (!seg || typeof seg !== "object") return { type: "text", text: String(seg ?? "") };
 
       const type = String(seg.type || "text").toLowerCase();
-      const isLink = type === "link" || type === "linkobj" || type === "ref" || type === "mention";
+      const isLink =
+        type === "link" ||
+        type === "linkobj" ||
+        type === "ref" ||
+        type === "mention" ||
+        type === "linkbtn";
 
       if (isLink) {
         const targetId =
           (seg.recordGuid || seg.targetGuid || seg.recordId || seg.targetId || seg.guid || seg.id) ??
-          (seg.obj && (seg.obj.recordGuid || seg.obj.targetGuid || seg.obj.recordId || seg.obj.targetId || seg.obj.guid || seg.obj.id));
+          (seg.obj && (seg.obj.recordGuid || seg.obj.targetGuid || seg.obj.recordId || seg.obj.targetId || seg.obj.guid || seg.obj.id)) ??
+          (seg.text && typeof seg.text === "object"
+            ? seg.text.guid ||
+              seg.text.recordGuid ||
+              seg.text.targetGuid ||
+              seg.text.recordId ||
+              seg.text.targetId ||
+              seg.text.id
+            : null);
 
-        const recordName = targetId ? this._getRecordNameFromGuid(String(targetId)) : null;
+        const recordName = targetId ? this._getRecordNameFromGuid(String(targetId), null, ctx) : null;
 
         const urlText =
           (typeof seg.url === "string" && seg.url.trim()) ||
           (typeof seg.href === "string" && seg.href.trim()) ||
-          (seg.obj && (seg.obj.url || seg.obj.href));
+          (seg.obj && (seg.obj.url || seg.obj.href || seg.obj.link));
 
-        const labelText =
+        let labelText =
           (typeof seg.text === "string" && seg.text.trim()) ||
+          (seg.text && typeof seg.text === "object" ? this._pickDisplayStringFromLinkObject(seg.text) : null) ||
           (typeof seg.label === "string" && seg.label.trim()) ||
           (typeof seg.title === "string" && seg.title.trim()) ||
           (seg.obj && (seg.obj.displayName || seg.obj.name || seg.obj.title));
+
+        labelText = labelText ? String(labelText) : null;
 
         const shown = recordName || (urlText ? String(urlText) : null) || (labelText ? String(labelText) : null) || "link";
 
@@ -816,9 +926,20 @@ class Plugin extends AppPlugin {
     const t = String(type || "").toLowerCase();
     if (!this._isLinkLikeLine(t)) return null;
 
+    if (props && typeof props === "object") {
+      if (props.text && typeof props.text === "object") {
+        const fromPropText = this._pickDisplayStringFromLinkObject(props.text);
+        if (fromPropText && !this._looksLikeId(fromPropText)) return fromPropText;
+      }
+    }
+
     if (Array.isArray(segments)) {
       for (const s of segments) {
         if (!s || typeof s !== "object") continue;
+        if (s.text && typeof s.text === "object") {
+          const fromObj = this._pickDisplayStringFromLinkObject(s.text);
+          if (fromObj && !this._looksLikeId(fromObj)) return fromObj;
+        }
         const cand =
           (typeof s.text === "string" && s.text.trim()) ||
           (typeof s.label === "string" && s.label.trim()) ||
@@ -827,7 +948,7 @@ class Plugin extends AppPlugin {
           (typeof s.content === "string" && s.content.trim()) ||
           (typeof s.url === "string" && s.url.trim()) ||
           (typeof s.href === "string" && s.href.trim()) ||
-          (s.obj && (s.obj.displayName || s.obj.title || s.obj.name || s.obj.url || s.obj.href));
+          (s.obj && (s.obj.displayName || s.obj.title || s.obj.name || s.obj.url || s.obj.href || s.obj.link));
         if (cand && !this._looksLikeId(cand)) return String(cand);
       }
     }
@@ -849,6 +970,14 @@ class Plugin extends AppPlugin {
         const nested =
           props.target.title || props.target.name || props.target.displayName ||
           props.target.url || props.target.href || props.target.openUrl || props.target.targetUrl;
+        if (nested && !this._looksLikeId(String(nested))) return String(nested);
+      }
+      if (props.text && typeof props.text === "object") {
+        const nested =
+          this._pickDisplayStringFromLinkObject(props.text) ||
+          props.text.url ||
+          props.text.href ||
+          props.text.link;
         if (nested && !this._looksLikeId(String(nested))) return String(nested);
       }
       if (props.obj && typeof props.obj === "object") {
@@ -880,7 +1009,16 @@ class Plugin extends AppPlugin {
         return;
       }
       for (const [k, v] of Object.entries(obj)) {
-        if (skipKeys.has(k)) continue;
+        if (skipKeys.has(k)) {
+          if (k === "text" && v && typeof v === "object") {
+            const picked = this._pickDisplayStringFromLinkObject(v);
+            if (picked && !this._looksLikeId(picked)) {
+              candidates.push({ value: picked, fromDisplayKey: true, hasSpace: /\s/.test(picked) });
+            }
+            collect(v, depth + 1, k);
+          }
+          continue;
+        }
         if (typeof v === "string") {
           const s = v.trim();
           if (s.length < 1 || s.length > 300) continue;
@@ -890,7 +1028,15 @@ class Plugin extends AppPlugin {
           const fromDisplayKey = displayKeys.has(k);
           const hasSpace = /\s/.test(s);
           candidates.push({ value: s, fromDisplayKey, hasSpace });
-        } else if (v && typeof v === "object") collect(v, depth + 1, k);
+        } else if (v && typeof v === "object") {
+          const picked = this._pickDisplayStringFromLinkObject(v);
+          if (picked && !this._looksLikeId(picked)) {
+            const fromDisplayKey = displayKeys.has(k);
+            const hasSpace = /\s/.test(picked);
+            candidates.push({ value: picked, fromDisplayKey, hasSpace });
+          }
+          collect(v, depth + 1, k);
+        }
       }
     };
     if (Array.isArray(segments)) collect(segments, 0);
@@ -902,20 +1048,36 @@ class Plugin extends AppPlugin {
   _extractLinkTargetId(segments, props) {
     const keys = ["recordGuid", "targetGuid", "recordId", "targetId", "guid", "id"];
 
-    if (props && typeof props === "object") {
-      for (const k of keys) if (props[k]) return String(props[k]);
-      if (props.target && typeof props.target === "object") {
-        for (const k of keys) if (props.target[k]) return String(props.target[k]);
+    const fromObj = (obj) => {
+      if (!obj || typeof obj !== "object") return null;
+      for (const k of keys) if (obj[k]) return String(obj[k]);
+      if (obj.target && typeof obj.target === "object") {
+        for (const k of keys) if (obj.target[k]) return String(obj.target[k]);
       }
-      if (props.obj && typeof props.obj === "object") {
-        for (const k of keys) if (props.obj[k]) return String(props.obj[k]);
+      if (obj.obj && typeof obj.obj === "object") {
+        for (const k of keys) if (obj.obj[k]) return String(obj.obj[k]);
+      }
+      return null;
+    };
+
+    if (props && typeof props === "object") {
+      let id = fromObj(props);
+      if (id) return id;
+      if (props.text && typeof props.text === "object") {
+        id = fromObj(props.text);
+        if (id) return id;
       }
     }
 
     if (Array.isArray(segments)) {
       for (const s of segments) {
         if (!s || typeof s !== "object") continue;
-        for (const k of keys) if (s[k]) return String(s[k]);
+        let id = fromObj(s);
+        if (id) return id;
+        if (s.text && typeof s.text === "object") {
+          id = fromObj(s.text);
+          if (id) return id;
+        }
         if (s.obj && typeof s.obj === "object") {
           for (const k of keys) if (s.obj[k]) return String(s.obj[k]);
         }
@@ -925,8 +1087,15 @@ class Plugin extends AppPlugin {
     return null;
   }
 
-  _getRecordNameFromGuid(guid, getRecord) {
+  _getRecordNameFromGuid(guid, getRecord, ctx) {
     if (!guid) return null;
+    const g = String(guid);
+    const cache = ctx?.guidTitleCache;
+    if (cache && cache.has(g)) {
+      const info = cache.get(g);
+      if (info?.name && !this._looksLikeId(info.name)) return info.name;
+      return null;
+    }
     try {
       const resolve = getRecord && typeof getRecord === "function" ? getRecord : (g) => this.data?.getRecord?.(g);
       const rec = resolve(String(guid));
