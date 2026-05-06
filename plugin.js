@@ -1,7 +1,7 @@
-//Xray Viewer - v1.06
+//Xray Viewer - v1.0.7
 // Show structure of a record in a panel or create a record with its contents
 
-const XCOPY_VERSION = "2025-05-link-multi-guid";
+const XCOPY_VERSION = "1.0.7";
 
 class Plugin extends AppPlugin {
   onLoad() {
@@ -100,6 +100,8 @@ class Plugin extends AppPlugin {
   // --------------------------------------------
   _initRecordStructureView() {
     this._structureViewRecordGuid = null;
+    this._structureShowTechnicalNodes = false;
+    this._structurePanelCtx = null;
 
     this.ui.registerCustomPanelType("record-structure-view", (panel) => {
       this.renderStructurePanel(panel);
@@ -170,6 +172,137 @@ class Plugin extends AppPlugin {
     return t === "linkbtn" || t === "link" || t === "linkobj" || t === "ref" || t === "mention";
   }
 
+  _technicalLineTypes() {
+    return new Set(["document", "app", "gplugin"]);
+  }
+
+  _isTechnicalLineItem(item) {
+    return this._technicalLineTypes().has(String(item?.type || "").toLowerCase());
+  }
+
+  /** When hiding technical rows, attach children under the nearest non-technical ancestor (or root). */
+  _structureDisplayParentGuid(item, itemByGuid, itemGuids) {
+    let p = item.parent_guid;
+    while (p != null && p !== "" && itemGuids.has(p)) {
+      const parentItem = itemByGuid.get(p);
+      if (!parentItem || !this._isTechnicalLineItem(parentItem)) return p;
+      p = parentItem.parent_guid;
+    }
+    return "__root__";
+  }
+
+  _buildStructureParentMap(items, showTechnical) {
+    const itemGuids = new Set(items.map((i) => i.guid));
+    const itemByGuid = new Map(items.map((i) => [i.guid, i]));
+    const byParent = new Map();
+    byParent.set("__root__", []);
+
+    for (const item of items) {
+      if (!showTechnical && this._isTechnicalLineItem(item)) continue;
+
+      let pid;
+      if (showTechnical) {
+        pid =
+          item.parent_guid == null || item.parent_guid === "" || !itemGuids.has(item.parent_guid)
+            ? "__root__"
+            : item.parent_guid;
+      } else {
+        pid = this._structureDisplayParentGuid(item, itemByGuid, itemGuids);
+      }
+
+      if (pid === "__root__" || !itemGuids.has(pid)) {
+        byParent.get("__root__").push(item);
+      } else {
+        if (!byParent.has(pid)) byParent.set(pid, []);
+        byParent.get(pid).push(item);
+      }
+    }
+    return byParent;
+  }
+
+  _buildStructureSummaryLine(items, showTechnical) {
+    const n = items.length;
+    let techCount = 0;
+    for (const i of items) if (this._isTechnicalLineItem(i)) techCount++;
+    if (showTechnical || techCount === 0) return n + " element" + (n === 1 ? "" : "s");
+    const visible = n - techCount;
+    return (
+      visible +
+      " element" +
+      (visible === 1 ? "" : "s") +
+      " · " +
+      techCount +
+      " technical hidden"
+    );
+  }
+
+  _buildStructureTreeHtml(items, previewByGuid, showTechnical) {
+    const byParent = this._buildStructureParentMap(items, showTechnical);
+
+    const typeInfo = (type) => {
+      const map = {
+        task: { label: "Task", icon: "☐", class: "rsv-task" },
+        text: { label: "Text", icon: "¶", class: "rsv-text" },
+        heading: { label: "Heading", icon: "H", class: "rsv-heading" },
+        ulist: { label: "Bullet list", icon: "•", class: "rsv-ulist" },
+        olist: { label: "Numbered list", icon: "1.", class: "rsv-olist" },
+        quote: { label: "Quote", icon: "\u201C\u201D", class: "rsv-quote" },
+        block: { label: "Block", icon: "▢", class: "rsv-block" },
+        hr: { label: "Divider", icon: "—", class: "rsv-hr" },
+        image: { label: "Image", icon: "🖼", class: "rsv-image" },
+        file: { label: "File", icon: "📎", class: "rsv-file" },
+        ascii_banner: { label: "Banner", icon: "▤", class: "rsv-banner" },
+        document: { label: "Document", icon: "◆", class: "rsv-document rsv-technical-type" },
+        app: { label: "App", icon: "⚙", class: "rsv-app rsv-technical-type" },
+        gplugin: { label: "Plugin", icon: "▣", class: "rsv-gplugin rsv-technical-type" },
+      };
+      return map[type] || { label: type || "Item", icon: "•", class: "rsv-default" };
+    };
+
+    const renderNode = (item, depth) => {
+      const info = typeInfo(String(item.type || "").toLowerCase());
+      const preview = previewByGuid[item.guid] ?? "";
+      const children = byParent.get(item.guid) || [];
+      const childHtml = children.map((c) => renderNode(c, depth + 1)).join("");
+      const techExtra =
+        showTechnical && this._isTechnicalLineItem(item)
+          ? '<span class="rsv-tech-badge">technical</span>'
+          : "";
+      const techClass =
+        showTechnical && this._isTechnicalLineItem(item) ? " rsv-node--technical" : "";
+      return (
+        '<div class="rsv-node ' +
+        info.class +
+        techClass +
+        '" data-depth="' +
+        depth +
+        '"><div class="rsv-node-header"><span class="rsv-icon">' +
+        info.icon +
+        '</span><span class="rsv-type">' +
+        info.label +
+        "</span>" +
+        techExtra +
+        (preview ? '<span class="rsv-preview">' + this.escapeHtml(preview) + "</span>" : "") +
+        '</div>' +
+        (childHtml ? '<div class="rsv-children">' + childHtml + "</div>" : "") +
+        "</div>"
+      );
+    };
+
+    const roots = byParent.get("__root__") || [];
+    return roots.map((r) => renderNode(r, 0)).join("");
+  }
+
+  _refreshStructurePanelTree(element) {
+    const ctx = this._structurePanelCtx;
+    if (!ctx || !element) return;
+    const showTechnical = !!this._structureShowTechnicalNodes;
+    const treeEl = element.querySelector(".rsv-tree");
+    const summaryLineEl = element.querySelector(".rsv-summary-line");
+    if (treeEl) treeEl.innerHTML = this._buildStructureTreeHtml(ctx.items, ctx.previewByGuid, showTechnical);
+    if (summaryLineEl) summaryLineEl.textContent = this._buildStructureSummaryLine(ctx.items, showTechnical);
+  }
+
   /**
    * Inline title / URL from structured segment payloads (linkobj {link,title}, ref {guid,title?}, etc.).
    */
@@ -209,10 +342,21 @@ class Plugin extends AppPlugin {
   _candidateStringMaybeRecordGuid(s) {
     if (typeof s !== "string") return false;
     const t = s.trim();
-    if (t.length < 10 || t.length > 96) return false;
+    if (t.length < 14 || t.length > 96) return false;
     if (/\s/.test(t)) return false;
     if (/^https?:\/\//i.test(t)) return false;
+    if (t.toLowerCase() === "link-icons") return false;
     return /^[0-9A-Za-z_-]+$/.test(t) || /^[0-9a-f-]{20,}$/i.test(t);
+  }
+
+  /** View ids can be non-guid strings; keep filter broader than record guid filter. */
+  _candidateStringMaybeViewId(s) {
+    if (typeof s !== "string") return false;
+    const t = s.trim();
+    if (t.length < 2 || t.length > 120) return false;
+    if (/\s/.test(t)) return false;
+    if (/^https?:\/\//i.test(t)) return false;
+    return /^[0-9A-Za-z._:-]+$/.test(t);
   }
 
   /** Pull ids from deep-link style strings (query params, encoded segments). */
@@ -282,12 +426,180 @@ class Plugin extends AppPlugin {
     return ordered;
   }
 
+  /** Optional collection guid embedded next to record refs — prioritize that collection when resolving titles. */
+  _extractCollectionGuidHint(segments, props) {
+    const keys = new Set([
+      "collectionguid",
+      "collection_guid",
+      "collectionid",
+      "collection_id",
+      "parentcollectionguid",
+      "plugin_guid",
+      "pluginguid",
+    ]);
+
+    const walk = (obj, depth) => {
+      if (depth > 8 || !obj || typeof obj !== "object") return null;
+      if (Array.isArray(obj)) {
+        for (const x of obj) {
+          const r = walk(x, depth + 1);
+          if (r) return r;
+        }
+        return null;
+      }
+      for (const [k, v] of Object.entries(obj)) {
+        const kl = String(k || "").toLowerCase().replace(/_/g, "");
+        if (typeof v === "string" && keys.has(kl) && this._candidateStringMaybeRecordGuid(v)) return v.trim();
+        if (v && typeof v === "object") {
+          const r = walk(v, depth + 1);
+          if (r) return r;
+        }
+      }
+      return null;
+    };
+
+    if (props && typeof props === "object") {
+      const r = walk(props, 0);
+      if (r) return r;
+    }
+    if (Array.isArray(segments)) {
+      for (const seg of segments) {
+        const r = walk(seg, 0);
+        if (r) return r;
+      }
+    }
+    return null;
+  }
+
+  _extractViewIdCandidates(segments, props) {
+    const out = [];
+    const seen = new Set();
+    const add = (v) => {
+      const s = String(v || "").trim();
+      if (!this._candidateStringMaybeViewId(s)) return;
+      if (seen.has(s)) return;
+      seen.add(s);
+      out.push(s);
+    };
+    const fromString = (str) => {
+      if (typeof str !== "string") return;
+      const re = /(?:^|[?&#])(?:viewid|view_id)=([^&]+)/gi;
+      let m;
+      while ((m = re.exec(str))) {
+        try {
+          add(decodeURIComponent(m[1]));
+        } catch (_) {}
+      }
+    };
+    const walk = (obj, depth) => {
+      if (depth > 8 || !obj || typeof obj !== "object") return;
+      if (Array.isArray(obj)) {
+        for (const x of obj) walk(x, depth + 1);
+        return;
+      }
+      for (const [k, v] of Object.entries(obj)) {
+        const kl = String(k || "").toLowerCase().replace(/_/g, "");
+        if (typeof v === "string") {
+          if (kl === "viewid" || kl === "viewguid" || kl === "sidebaractionguid") add(v);
+          fromString(v);
+        } else if (v && typeof v === "object") {
+          walk(v, depth + 1);
+        }
+      }
+    };
+    if (props && typeof props === "object") walk(props, 0);
+    if (Array.isArray(segments)) for (const seg of segments) walk(seg, 0);
+    return out;
+  }
+
+  _viewTypeLabel(t) {
+    const x = String(t || "").toLowerCase();
+    if (x === "board") return "Board";
+    if (x === "table") return "Table";
+    if (x === "gallery") return "Gallery";
+    if (x === "calendar") return "Calendar";
+    if (x === "record") return "Record";
+    if (!x) return "View";
+    return x.charAt(0).toUpperCase() + x.slice(1);
+  }
+
+  async _resolveViewInfoForLink(segments, props, viewCache) {
+    const viewIds = this._extractViewIdCandidates(segments, props);
+    const guidCandidates = this._collectLinkTargetIdCandidates(segments, props);
+    const idsToTry = [...viewIds, ...guidCandidates.filter((g) => !viewIds.includes(g))];
+    if (!idsToTry.length) return null;
+    const hint = this._extractCollectionGuidHint(segments, props);
+    const collections = await this.data?.getAllCollections?.();
+    if (!Array.isArray(collections) || !collections.length) return null;
+
+    let ordered = collections;
+    if (hint) {
+      ordered = [...collections].sort((a, b) => {
+        const ag = String(a?.getGuid?.() || "") === String(hint) ? 0 : 1;
+        const bg = String(b?.getGuid?.() || "") === String(hint) ? 0 : 1;
+        return ag - bg;
+      });
+    }
+
+    for (const viewId of idsToTry) {
+      if (viewCache?.has(viewId)) {
+        const cached = viewCache.get(viewId);
+        if (cached) return cached;
+        continue;
+      }
+      let found = null;
+      for (const col of ordered) {
+        const cfg = col?.getConfiguration?.();
+        const views = Array.isArray(cfg?.views) ? cfg.views : [];
+        const match = views.find((v) => String(v?.id || "") === String(viewId));
+        if (match) {
+          const label = match.label || match.name || this._viewTypeLabel(match.type);
+          const collectionName = col.getName?.() || col.name || null;
+          found = { label: String(label || "View"), collectionName: collectionName || null };
+          break;
+        }
+        if (String(cfg?.sidebar_action?.guid || "") === String(viewId)) {
+          const action = String(cfg?.sidebar_action?.action || "");
+          const label = action ? this._viewTypeLabel(action) : "Sidebar";
+          const collectionName = col.getName?.() || col.name || null;
+          found = { label: String(label), collectionName: collectionName || null };
+          break;
+        }
+      }
+      if (viewCache) viewCache.set(viewId, found);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  _resolvePluginInfoForGuid(guid, pluginCache) {
+    const g = String(guid || "").trim();
+    if (!g) return null;
+    if (pluginCache?.has(g)) return pluginCache.get(g);
+    let info = null;
+    try {
+      const plugin = this.data?.getPluginByGuid?.(g);
+      if (plugin) {
+        const name = plugin.getName?.() || plugin.name || null;
+        if (name && !this._looksLikeId(name)) {
+          info = { name: String(name), kind: "plugin" };
+        }
+      }
+    } catch (_) {}
+    if (pluginCache) pluginCache.set(g, info);
+    return info;
+  }
+
   async _resolveBestRecordInfoForLink(segments, props, cache) {
+    const hint = this._extractCollectionGuidHint(segments, props);
     const candidates = this._collectLinkTargetIdCandidates(segments, props);
     for (const cid of candidates) {
       let info = cache?.get(cid);
       if (info === undefined) {
-        info = await this._resolveGuidToRecordInfo(cid);
+        info = await this._resolveGuidToRecordInfo(cid, hint);
+        if (cache) cache.set(cid, info);
+      } else if ((!info || !info.name || this._looksLikeId(info.name)) && hint) {
+        info = await this._resolveGuidToRecordInfo(cid, hint);
         if (cache) cache.set(cid, info);
       }
       if (info?.name && !this._looksLikeId(info.name)) {
@@ -349,6 +661,8 @@ class Plugin extends AppPlugin {
   async _resolveLinkLineDisplayAsync(lineItem, options) {
     const maxLen = options?.maxPreviewLen ?? 60;
     const cache = options.guidCache;
+    const viewCache = options.viewCache;
+    const pluginCache = options.pluginCache;
     const type = String(lineItem?.type || "").toLowerCase();
     const segments = Array.isArray(lineItem?.segments) ? lineItem.segments : [];
     const props = lineItem?.props && typeof lineItem.props === "object" ? lineItem.props : null;
@@ -369,6 +683,19 @@ class Plugin extends AppPlugin {
     if (info?.name && !this._looksLikeId(info.name)) {
       const display = info.collectionName ? `${info.name} (${info.collectionName})` : info.name;
       return display.length > maxLen ? display.slice(0, maxLen) + "…" : display;
+    }
+
+    const viewInfo = await this._resolveViewInfoForLink(segments, props, viewCache);
+    if (viewInfo?.label && !this._looksLikeId(viewInfo.label)) {
+      const display = viewInfo.collectionName ? `${viewInfo.label} (${viewInfo.collectionName})` : viewInfo.label;
+      return display.length > maxLen ? display.slice(0, maxLen) + "…" : display;
+    }
+
+    if (matchedGuid) {
+      const pluginInfo = this._resolvePluginInfoForGuid(matchedGuid, pluginCache);
+      if (pluginInfo?.name && !this._looksLikeId(pluginInfo.name)) {
+        return pluginInfo.name.length > maxLen ? pluginInfo.name.slice(0, maxLen) + "…" : pluginInfo.name;
+      }
     }
 
     const joined = segments.map((s) => this._segmentToPlainSnippet(s)).join("").trim();
@@ -486,22 +813,16 @@ class Plugin extends AppPlugin {
       backlinks = [];
     }
 
+    if (!this._structurePanelCtx || String(this._structurePanelCtx.recordGuid || "") !== String(recordGuid || "")) {
+      this._structureShowTechnicalNodes = false;
+    }
+
     let items = [];
     try {
       items = (await record.getLineItems?.()) || [];
     } catch (err) {
       element.innerHTML = '<div class="rsv-empty">Could not load line items: ' + String(err) + '</div>';
       return;
-    }
-
-    const itemGuids = new Set(items.map((i) => i.guid));
-    const byParent = new Map();
-    byParent.set("__root__", []);
-
-    for (const item of items) {
-      const pid = item.parent_guid == null || item.parent_guid === "" || !itemGuids.has(item.parent_guid) ? "__root__" : item.parent_guid;
-      if (!byParent.has(pid)) byParent.set(pid, []);
-      byParent.get(pid).push(item);
     }
 
     const linkTargetGuids = new Set();
@@ -513,10 +834,14 @@ class Plugin extends AppPlugin {
       }
     }
     const guidCache = await this._buildGuidRecordInfoCache(linkTargetGuids);
+    const viewCache = new Map();
+    const pluginCache = new Map();
 
     const previewPromises = items.map(async (item) => {
       const text = await this._resolveLinkLineDisplayAsync(item, {
         guidCache,
+        viewCache,
+        pluginCache,
         maxPreviewLen: 60,
       });
       return { guid: item.guid, text };
@@ -524,34 +849,11 @@ class Plugin extends AppPlugin {
     const previewByGuid = {};
     for (const p of await Promise.all(previewPromises)) previewByGuid[p.guid] = p.text;
 
-    const typeInfo = (type) => {
-      const map = {
-        task: { label: "Task", icon: "☐", class: "rsv-task" },
-        text: { label: "Text", icon: "¶", class: "rsv-text" },
-        heading: { label: "Heading", icon: "H", class: "rsv-heading" },
-        ulist: { label: "Bullet list", icon: "•", class: "rsv-ulist" },
-        olist: { label: "Numbered list", icon: "1.", class: "rsv-olist" },
-        quote: { label: "Quote", icon: "\u201C\u201D", class: "rsv-quote" },
-        block: { label: "Block", icon: "▢", class: "rsv-block" },
-        hr: { label: "Divider", icon: "—", class: "rsv-hr" },
-        image: { label: "Image", icon: "🖼", class: "rsv-image" },
-        file: { label: "File", icon: "📎", class: "rsv-file" },
-        ascii_banner: { label: "Banner", icon: "▤", class: "rsv-banner" },
-      };
-      return map[type] || { label: type || "Item", icon: "•", class: "rsv-default" };
-    };
+    const showTechnical = !!this._structureShowTechnicalNodes;
+    const summaryLine = this._buildStructureSummaryLine(items, showTechnical);
+    const treeHtml = this._buildStructureTreeHtml(items, previewByGuid, showTechnical);
 
-    const renderNode = (item, depth) => {
-      const info = typeInfo(item.type);
-      const preview = previewByGuid[item.guid] ?? "";
-      const children = byParent.get(item.guid) || [];
-      const childHtml = children.map((c) => renderNode(c, depth + 1)).join("");
-      return '<div class="rsv-node ' + info.class + '" data-depth="' + depth + '"><div class="rsv-node-header"><span class="rsv-icon">' + info.icon + '</span><span class="rsv-type">' + info.label + '</span>' + (preview ? '<span class="rsv-preview">' + this.escapeHtml(preview) + '</span>' : "") + '</div>' + (childHtml ? '<div class="rsv-children">' + childHtml + '</div>' : "") + '</div>';
-    };
-
-    const roots = byParent.get("__root__") || [];
-    const treeHtml = roots.map((r) => renderNode(r, 0)).join("");
-    const summary = items.length + " element" + (items.length === 1 ? "" : "s");
+    this._structurePanelCtx = { items, previewByGuid, recordGuid };
 
     const blList = backlinks.map((bl) => {
       const doc = bl.from_document || bl.fromDocument || {};
@@ -565,7 +867,29 @@ class Plugin extends AppPlugin {
       ? '<div class="rsv-backlinks-empty">No other records link to this one.</div>'
       : '<ul class="rsv-backlinks-list">' + blList.map((bl) => '<li class="rsv-backlink-item" data-record-guid="' + this.escapeHtml(bl.docGuid || "") + '"><span class="rsv-backlink-icon">↩</span><span class="rsv-backlink-record">' + bl.docName + '</span>' + (bl.itemPreview ? '<span class="rsv-backlink-context">"' + bl.itemPreview + '…"</span>' : "") + '</li>').join("") + '</ul>';
 
-    element.innerHTML = '<div class="rsv-container"><div class="rsv-summary">' + summary + '</div><div class="rsv-tree">' + treeHtml + '</div><div class="rsv-section rsv-backreferences"><div class="rsv-section-title">↩ Backreferences (' + backlinks.length + ')</div>' + backlinksHtml + '</div></div>';
+    const toolbarChecked = showTechnical ? " checked" : "";
+    element.innerHTML =
+      '<div class="rsv-container">' +
+      '<label class="rsv-tech-toggle"><input type="checkbox" class="rsv-show-technical"' +
+      toolbarChecked +
+      ' /> Show technical nodes (document / app / gplugin)</label>' +
+      '<div class="rsv-summary"><span class="rsv-summary-line">' +
+      this.escapeHtml(summaryLine) +
+      '</span></div><div class="rsv-tree">' +
+      treeHtml +
+      '</div><div class="rsv-section rsv-backreferences"><div class="rsv-section-title">↩ Backreferences (' +
+      backlinks.length +
+      ")</div>" +
+      backlinksHtml +
+      "</div></div>";
+
+    const techCb = element.querySelector(".rsv-show-technical");
+    if (techCb) {
+      techCb.addEventListener("change", () => {
+        this._structureShowTechnicalNodes = !!techCb.checked;
+        this._refreshStructurePanelTree(element);
+      });
+    }
 
     element.querySelectorAll(".rsv-backlink-item[data-record-guid]").forEach((el) => {
       const guid = el.getAttribute("data-record-guid");
@@ -595,6 +919,11 @@ class Plugin extends AppPlugin {
 .rsv-backlink-context{font-size:12px;color:#666;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:200px}
 .rsv-backlinks-empty{color:#666;font-size:13px;padding:4px 0}
 .rsv-summary{margin-bottom:16px;font-weight:600;color:#333}
+.rsv-tech-toggle{display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:13px;color:#444;cursor:pointer;-webkit-user-select:none;user-select:none}
+.rsv-tech-toggle input{accent-color:#06c}
+.rsv-node--technical>.rsv-node-header{background:#eaeef5;border:1px dashed #c8d0e0}
+.rsv-tech-badge{font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:#516079;background:#dfe6f2;padding:2px 6px;border-radius:4px;flex-shrink:0}
+.rsv-technical-type .rsv-icon{opacity:.88}
 .rsv-tree{font-family:inherit}
 .rsv-node{margin-bottom:4px}
 .rsv-node-header{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;padding:6px 10px;border-radius:6px;background:#f5f5f5}
@@ -1077,7 +1406,19 @@ class Plugin extends AppPlugin {
     ]);
     const guidOrIdLike = /^[0-9a-zA-Z]{14,}$/;
     const hexGuidLike = /^[0-9a-f-]{20,}$/i;
-    const nonDisplayTokens = new Set(["link-icons", "table", "linkbtn", "link", "linkobj", "ref", "mention", "text"]);
+    const nonDisplayTokens = new Set([
+      "flames",
+      "outline",
+      "link-icons",
+      "link-buttons",
+      "table",
+      "linkbtn",
+      "link",
+      "linkobj",
+      "ref",
+      "mention",
+      "text",
+    ]);
     const displayKeys = new Set(["text", "label", "title", "name", "displayName", "content", "caption"]);
     const candidates = [];
 
@@ -1150,15 +1491,45 @@ class Plugin extends AppPlugin {
     }
   }
 
+  async _resolveGuidViaSearch(g) {
+    const sq = this.data?.searchByQuery;
+    if (typeof sq !== "function") return null;
+    try {
+      const res = await sq.call(this.data, g, 120);
+      if (!res || (typeof res.error === "string" && res.error.trim())) return null;
+      if (Array.isArray(res.records)) {
+        for (const r of res.records) {
+          if (!r) continue;
+          if (String(r.guid) !== g && String(r.getGuid?.() || "") !== g) continue;
+          const name = r.getName?.() || r.name || r.title || null;
+          if (name && !this._looksLikeId(name)) return { name, collectionName: null };
+        }
+      }
+      if (Array.isArray(res.lines)) {
+        for (const line of res.lines) {
+          try {
+            const rec = typeof line?.getRecord === "function" ? line.getRecord() : null;
+            if (!rec) continue;
+            if (String(rec.guid) !== g && String(rec.getGuid?.() || "") !== g) continue;
+            const name = rec.getName?.() || rec.name || rec.title || null;
+            if (name && !this._looksLikeId(name)) return { name, collectionName: null };
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   /**
    * Resolve a record GUID to name and optional collection name.
    * Tries this.data.getRecord(guid) first, then falls back to scanning
    * all collections via getAllCollections() + getAllRecords() so records
    * not yet loaded in the app can still be resolved.
    * @param {string} guid - Record GUID
+   * @param {string|null} [collectionHint] - If present, that collection is scanned first (cross-collection links).
    * @returns {Promise<{ name: string, collectionName: string | null } | null>}
    */
-  async _resolveGuidToRecordInfo(guid) {
+  async _resolveGuidToRecordInfo(guid, collectionHint) {
     if (!guid || !this.data) return null;
     const g = String(guid);
     try {
@@ -1182,10 +1553,41 @@ class Plugin extends AppPlugin {
         } catch (_) {}
       }
       const getAllCollections = this.data.getAllCollections;
-      if (typeof getAllCollections !== "function") return null;
-      const collections = await getAllCollections.call(this.data);
-      if (!Array.isArray(collections)) return null;
+      if (typeof getAllCollections !== "function") {
+        const searched = await this._resolveGuidViaSearch(g);
+        return searched || null;
+      }
+      let collections = await getAllCollections.call(this.data);
+      if (!Array.isArray(collections)) {
+        const searched = await this._resolveGuidViaSearch(g);
+        return searched || null;
+      }
+
+      const hint = collectionHint && String(collectionHint).trim() !== g ? String(collectionHint).trim() : null;
+      if (hint) {
+        collections = [...collections].sort((a, b) => {
+          const ag = String(a?.getGuid?.() || "") === hint ? 0 : 1;
+          const bg = String(b?.getGuid?.() || "") === hint ? 0 : 1;
+          return ag - bg;
+        });
+      }
+
       for (const col of collections) {
+        const colGet = col?.getRecord;
+        if (typeof colGet === "function") {
+          try {
+            let direct = colGet.call(col, g);
+            if (direct && typeof direct.then === "function") direct = await direct;
+            if (direct) {
+              const name = direct.getName?.() || direct.name || direct.title || null;
+              const collectionName = col.getName?.() || col.name || null;
+              if (name && !this._looksLikeId(name)) {
+                return { name, collectionName: collectionName || null };
+              }
+            }
+          } catch (_) {}
+        }
+
         const getAllRecords = col.getAllRecords;
         if (typeof getAllRecords !== "function") continue;
         const records = await getAllRecords.call(col);
@@ -1202,7 +1604,8 @@ class Plugin extends AppPlugin {
           };
         }
       }
-      return null;
+      const searched = await this._resolveGuidViaSearch(g);
+      return searched || null;
     } catch (_) {
       return null;
     }

@@ -1,41 +1,91 @@
 # XRay Viewer
 
-A Thymer plugin that lets you inspect and duplicate records. View the full structure of a record or copy it (including contents and backreferences) into a new record in the same collection.
+Version: `1.0.7`
+
+XRay Viewer is a Thymer plugin to inspect record structure and duplicate record content safely. It is built for debugging complex line-item payloads (including link buttons) and for creating full record copies with backreferences.
 
 ## Features
 
-### Record Structure View
+### 1) XRay structure panel
 
-Visualize all elements in the current record as a tree. Shows:
+Open the current record in a custom panel and inspect line-item hierarchy with previews.
 
-- **Element hierarchy** – tasks, text, headings, lists, quotes, images, files, and more
-- **Preview snippets** – short text previews for each element
-- **Backreferences** – records that link to the current record (click to navigate)
+- Tree rendering of line items and nested children
+- Link/backreference awareness
+- Clickable backlinks to navigate to source records
+- Improved link display resolution for `link`, `linkobj`, `ref`, `mention`, and `linkbtn`
 
-**How to use:**
+### 2) Hide technical nodes by default
 
-- **Sidebar** – click "Record structure"
-- **Command palette** – "XRay Viewer: Show record structure"
+Technical line types are hidden by default to reduce noise:
 
-### Record Structure Copy
+- `document`
+- `app`
+- `gplugin`
 
-Create a full copy of the active record in the same collection. The new record includes:
+Use the panel toggle to show them when needed:
 
-- All properties
-- The full body tree (line items, hierarchy)
-- A header noting the source record
-- Backreferences
+- **Show technical nodes (document / app / gplugin)**
 
-**How to use:**
+When shown, technical rows include subtle visual badges and styling.
 
-- **Command palette** – "XRay Viewer: Record structure copy"
+### 3) Advanced link target resolution
+
+The plugin attempts to resolve link targets across multiple target classes:
+
+- Record targets (`getRecord`, workspace records, collection scans, search fallback)
+- View targets (collection `views` config and sidebar action GUIDs)
+- Plugin/collection GUID targets (`getPluginByGuid`)
+
+This significantly improves display of button-style links where payloads vary by shape.
+
+### 4) Unresolved link diagnostics (debug)
+
+For unresolved `linkbtn` cases, the plugin emits deduplicated console warnings with:
+
+- candidate target IDs
+- candidate view IDs
+- object key paths observed in payload
+
+This helps quickly add support for new payload variants.
+
+### 5) Record copy command
+
+Copy active record structure into a new record in the active collection:
+
+- preserves body hierarchy
+- copies supported properties
+- rewrites link targets where needed
+- appends backreferences section
+
+## Commands / Entry points
+
+- Sidebar item: **XRay View**
+- Command palette: **XRay Viewer: Show record elements**
+- Command palette: **XRay Viewer: Copy record elements**
+
+## Recent fixes and enhancements included in 1.0.7
+
+- Unified link display resolver pipeline for structure previews
+- GUID candidate extraction with priority ordering and nested payload traversal
+- Better handling for object-shaped segment text (prevents `[object Object]` outputs)
+- Cross-collection resolution improvements:
+  - collection hint support
+  - per-collection direct lookup when available
+  - search fallback
+- View label resolution for collection-view links (`Board`, `Journal`, `Table`, etc.)
+- Technical-node filtering with runtime toggle
+- Token filtering to avoid showing style values like `link-buttons` / `link-icons` as labels
 
 ## Requirements
 
 - Thymer with plugin support
-- An open record (for both features)
-- For copy: an active collection
+- Open record for structure view
+- Active collection for copy operation
 
 ## Installation
 
-Install the plugin via your Thymer workspace plugin management. The plugin consists of `plugin.js` and `plugin.json`.
+Install via Thymer plugin management with:
+
+- `plugin.js`
+- `plugin.json`

@@ -3,7 +3,7 @@
 	"name": "XRay Viewer",
 	"icon": "files",
 	"item_name": "Note",
-	"description": "Duplicate the active record i",
+	"description": "Inspect record structure and copy record elements (v1.0.7)",
 	"show_sidebar_items": true,
 	"show_cmdpal_items": true,
 	"views": [],
@@ -16,6 +16,8 @@
 		"views": false,
 		"sidebar": false
 	},
-	"custom": {},
+	"custom": {
+		"version": "1.0.7"
+	},
 	"home": false
 }
