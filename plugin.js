@@ -1,7 +1,7 @@
-//Xray Viewer - v1.05
+//Xray Viewer - v1.06
 // Show structure of a record in a panel or create a record with its contents
 
-const XCOPY_VERSION = "2025-05-display-resolver";
+const XCOPY_VERSION = "2025-05-link-multi-guid";
 
 class Plugin extends AppPlugin {
   onLoad() {
@@ -191,6 +191,112 @@ class Plugin extends AppPlugin {
     return null;
   }
 
+  _guidKeyPriority(key) {
+    const k = String(key || "")
+      .toLowerCase()
+      .replace(/_/g, "");
+    if (k === "recordguid" || k === "targetguid") return 0;
+    if (k === "rootid" || k === "openrootid" || k === "documentguid" || k === "noteguid" || k === "pageguid") return 1;
+    if (k === "recordid" || k === "targetid") return 2;
+    if (k.endsWith("guid") && k !== "lineitemguid" && k !== "parentguid") return 3;
+    if (k === "guid") return 4;
+    if (k === "id") return 5;
+    if (k === "lineitemguid" || k === "itemguid" || k === "lineguid") return 9;
+    return 50;
+  }
+
+  /** Loose filter for strings that might be Thymer record ids (avoids arbitrary prose). */
+  _candidateStringMaybeRecordGuid(s) {
+    if (typeof s !== "string") return false;
+    const t = s.trim();
+    if (t.length < 10 || t.length > 96) return false;
+    if (/\s/.test(t)) return false;
+    if (/^https?:\/\//i.test(t)) return false;
+    return /^[0-9A-Za-z_-]+$/.test(t) || /^[0-9a-f-]{20,}$/i.test(t);
+  }
+
+  /** Pull ids from deep-link style strings (query params, encoded segments). */
+  _extractGuidLikeTokensFromString(str) {
+    const out = [];
+    if (typeof str !== "string") return out;
+    const paramRe = /(?:^|[?&#])(?:guid|rootid|root_id|recordguid|record_guid)=([^&]+)/gi;
+    let m;
+    while ((m = paramRe.exec(str))) {
+      try {
+        const dec = decodeURIComponent(m[1]).trim();
+        if (this._candidateStringMaybeRecordGuid(dec)) out.push(dec);
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  /**
+   * Collect every plausible record identifier on link-like lines, ordered by key confidence.
+   * Fixes cases where the first key hit (e.g. generic `id`) is a line-item id while `recordGuid` still resolves.
+   */
+  _collectLinkTargetIdCandidates(segments, props) {
+    const buckets = [];
+
+    const pushId = (id, sort) => {
+      const s = String(id || "").trim();
+      if (!this._candidateStringMaybeRecordGuid(s)) return;
+      buckets.push({ id: s, sort });
+    };
+
+    const consider = (key, val) => {
+      const kp = this._guidKeyPriority(key);
+      if (typeof val === "string") {
+        const s = val.trim();
+        pushId(s, kp);
+        for (const e of this._extractGuidLikeTokensFromString(s)) {
+          pushId(e, kp + 0.5);
+        }
+      }
+    };
+
+    const walk = (obj, depth) => {
+      if (depth > 8 || !obj || typeof obj !== "object") return;
+      if (Array.isArray(obj)) {
+        for (const x of obj) walk(x, depth + 1);
+        return;
+      }
+      for (const [k, v] of Object.entries(obj)) {
+        consider(k, v);
+        if (v && typeof v === "object") walk(v, depth + 1);
+      }
+    };
+
+    if (props && typeof props === "object") walk(props, 0);
+    if (Array.isArray(segments)) {
+      for (const seg of segments) walk(seg, 0);
+    }
+
+    buckets.sort((a, b) => a.sort - b.sort || a.id.localeCompare(b.id));
+    const seen = new Set();
+    const ordered = [];
+    for (const b of buckets) {
+      if (seen.has(b.id)) continue;
+      seen.add(b.id);
+      ordered.push(b.id);
+    }
+    return ordered;
+  }
+
+  async _resolveBestRecordInfoForLink(segments, props, cache) {
+    const candidates = this._collectLinkTargetIdCandidates(segments, props);
+    for (const cid of candidates) {
+      let info = cache?.get(cid);
+      if (info === undefined) {
+        info = await this._resolveGuidToRecordInfo(cid);
+        if (cache) cache.set(cid, info);
+      }
+      if (info?.name && !this._looksLikeId(info.name)) {
+        return { info, matchedGuid: cid };
+      }
+    }
+    return { info: null, matchedGuid: candidates[0] || null };
+  }
+
   /** Plain snippet from one segment for previews (never "[object Object]"). */
   _segmentToPlainSnippet(seg) {
     if (!seg || typeof seg !== "object") return "";
@@ -230,8 +336,9 @@ class Plugin extends AppPlugin {
     const guids = new Set();
     for (const it of items || []) {
       if (!this._isLinkLikeLine(it?.type)) continue;
-      const id = this._extractLinkTargetId(it.segments, it.props);
-      if (id) guids.add(String(id));
+      for (const cid of this._collectLinkTargetIdCandidates(it.segments, it.props)) {
+        guids.add(cid);
+      }
     }
     return this._buildGuidRecordInfoCache(guids);
   }
@@ -258,17 +365,10 @@ class Plugin extends AppPlugin {
       return inline.length > maxLen ? inline.slice(0, maxLen) + "…" : inline;
     }
 
-    const targetId = this._extractLinkTargetId(segments, props);
-    if (targetId) {
-      let info = cache?.get(String(targetId));
-      if (info === undefined && cache) {
-        info = await this._resolveGuidToRecordInfo(String(targetId));
-        cache.set(String(targetId), info);
-      }
-      if (info?.name && !this._looksLikeId(info.name)) {
-        const display = info.collectionName ? `${info.name} (${info.collectionName})` : info.name;
-        return display.length > maxLen ? display.slice(0, maxLen) + "…" : display;
-      }
+    const { info, matchedGuid } = await this._resolveBestRecordInfoForLink(segments, props, cache);
+    if (info?.name && !this._looksLikeId(info.name)) {
+      const display = info.collectionName ? `${info.name} (${info.collectionName})` : info.name;
+      return display.length > maxLen ? display.slice(0, maxLen) + "…" : display;
     }
 
     const joined = segments.map((s) => this._segmentToPlainSnippet(s)).join("").trim();
@@ -276,10 +376,19 @@ class Plugin extends AppPlugin {
       return joined.length > maxLen ? joined.slice(0, maxLen) + "…" : joined;
     }
 
-    const raw = targetId || joined;
+    const raw = matchedGuid || joined;
     if (!raw) return "";
     const s = String(raw);
     return s.length > maxLen ? s.slice(0, maxLen) + "…" : s;
+  }
+
+  /** Sync: try resolving record title using every extracted guid-ish candidate (xcopy summaries). */
+  _tryRecordNameFromLinkPayload(segments, props, getRecord, ctx) {
+    for (const cid of this._collectLinkTargetIdCandidates(segments, props)) {
+      const name = this._getRecordNameFromGuid(cid, getRecord, ctx);
+      if (name && !this._looksLikeId(name)) return name;
+    }
+    return null;
   }
 
   escapeHtml(s) {
@@ -296,18 +405,6 @@ class Plugin extends AppPlugin {
     const result = [];
     const seenDocs = new Set();
     const target = String(targetGuid);
-    const linkTargetKeys = ["recordGuid", "targetGuid", "recordId", "targetId", "guid", "id"];
-    const extractGuid = (obj) => {
-      if (!obj || typeof obj !== "object") return null;
-      for (const k of linkTargetKeys) if (obj[k]) return String(obj[k]);
-      if (obj.target && typeof obj.target === "object") {
-        for (const k of linkTargetKeys) if (obj.target[k]) return String(obj.target[k]);
-      }
-      if (obj.obj && typeof obj.obj === "object") {
-        for (const k of linkTargetKeys) if (obj.obj[k]) return String(obj.obj[k]);
-      }
-      return null;
-    };
 
     for (const doc of allRecords) {
       const docGuid = doc.guid ?? doc.getGuid?.();
@@ -326,20 +423,9 @@ class Plugin extends AppPlugin {
         const isLinkLike = this._isLinkLikeLine(itemType);
 
         let pointsHere = false;
-        const guidFromProps =
-          extractGuid(props) ||
-          (props?.text && typeof props.text === "object" ? extractGuid(props.text) : null);
-        if (isLinkLike && guidFromProps === target) pointsHere = true;
-        if (!pointsHere) {
-          pointsHere = segments.some((seg) => {
-            if (!seg || typeof seg !== "object") return false;
-            const t = String(seg.type || "").toLowerCase();
-            if (!this._isLinkLikeLine(t)) return false;
-            const gid =
-              extractGuid(seg) ||
-              (seg.text && typeof seg.text === "object" ? extractGuid(seg.text) : null);
-            return gid === target;
-          });
+        if (isLinkLike) {
+          const ids = this._collectLinkTargetIdCandidates(segments, props);
+          pointsHere = ids.includes(target);
         }
         if (pointsHere) {
           const docName = typeof doc.getName === "function" ? doc.getName() : (doc.name ?? "Untitled");
@@ -421,8 +507,9 @@ class Plugin extends AppPlugin {
     const linkTargetGuids = new Set();
     for (const item of items) {
       if (this._isLinkLikeLine(item.type)) {
-        const id = this._extractLinkTargetId(item.segments, item.props);
-        if (id) linkTargetGuids.add(id);
+        for (const cid of this._collectLinkTargetIdCandidates(item.segments, item.props)) {
+          linkTargetGuids.add(cid);
+        }
       }
     }
     const guidCache = await this._buildGuidRecordInfoCache(linkTargetGuids);
@@ -580,7 +667,7 @@ class Plugin extends AppPlugin {
 
         const segmentsForCreate = isLinkLike
           ? this._cloneSegmentsRaw(rewritten.segments)
-          : this._cloneSegmentsSafe(rewritten.segments, ctx);
+          : this._cloneSegmentsSafe(rewritten.segments, ctx, propsForCreate);
 
         const propsForCreate =
           rewritten.props && typeof rewritten.props === "object" ? this._deepClone(rewritten.props) : null;
@@ -780,8 +867,7 @@ class Plugin extends AppPlugin {
     const fromLine = srcLine ? this._getDisplayTextFromLineItem(srcLine) : null;
     if (fromLine) return text.replace(/\[link\]/g, fromLine);
 
-    const targetId = this._extractLinkTargetId(segments, props);
-    const recName = this._getRecordNameFromGuid(targetId, getRecord, ctx);
+    const recName = this._tryRecordNameFromLinkPayload(segments, props, getRecord, ctx);
     if (recName && !this._looksLikeId(recName)) return text.replace(/\[link\]/g, recName);
 
     const linkText = this._extractLinkTextFromLine(type, segments, props);
@@ -810,7 +896,7 @@ class Plugin extends AppPlugin {
 
     if (!txtFixed.trim() && this._isLinkLikeLine(t)) {
       const targetId = this._extractLinkTargetId(segments, props);
-      const recName = this._getRecordNameFromGuid(targetId, getRecord, ctx);
+      const recName = this._tryRecordNameFromLinkPayload(segments, props, getRecord, ctx);
       const srcGuid = ctx?.srcGuid;
       const srcName = ctx?.srcName;
       const recNameOk =
@@ -855,15 +941,15 @@ class Plugin extends AppPlugin {
     return this._deepClone(Array.isArray(segments) ? segments : [{ type: "text", text: "" }]);
   }
 
-  _cloneSegmentsSafe(segments, ctx) {
+  _cloneSegmentsSafe(segments, ctx, lineProps) {
     if (!Array.isArray(segments)) return [{ type: "text", text: "" }];
 
     const out = [];
-    for (const seg of segments) out.push(this._sanitizeSegment(seg, ctx));
+    for (const seg of segments) out.push(this._sanitizeSegment(seg, ctx, lineProps));
     return out.length ? out : [{ type: "text", text: "" }];
   }
 
-  _sanitizeSegment(seg, ctx) {
+  _sanitizeSegment(seg, ctx, lineProps) {
     try {
       if (!seg || typeof seg !== "object") return { type: "text", text: String(seg ?? "") };
 
@@ -876,19 +962,12 @@ class Plugin extends AppPlugin {
         type === "linkbtn";
 
       if (isLink) {
-        const targetId =
-          (seg.recordGuid || seg.targetGuid || seg.recordId || seg.targetId || seg.guid || seg.id) ??
-          (seg.obj && (seg.obj.recordGuid || seg.obj.targetGuid || seg.obj.recordId || seg.obj.targetId || seg.obj.guid || seg.obj.id)) ??
-          (seg.text && typeof seg.text === "object"
-            ? seg.text.guid ||
-              seg.text.recordGuid ||
-              seg.text.targetGuid ||
-              seg.text.recordId ||
-              seg.text.targetId ||
-              seg.text.id
-            : null);
-
-        const recordName = targetId ? this._getRecordNameFromGuid(String(targetId), null, ctx) : null;
+        const ids = this._collectLinkTargetIdCandidates([seg], lineProps);
+        let recordName = null;
+        for (const tid of ids) {
+          recordName = this._getRecordNameFromGuid(String(tid), null, ctx);
+          if (recordName) break;
+        }
 
         const urlText =
           (typeof seg.url === "string" && seg.url.trim()) ||
@@ -1046,45 +1125,8 @@ class Plugin extends AppPlugin {
   }
 
   _extractLinkTargetId(segments, props) {
-    const keys = ["recordGuid", "targetGuid", "recordId", "targetId", "guid", "id"];
-
-    const fromObj = (obj) => {
-      if (!obj || typeof obj !== "object") return null;
-      for (const k of keys) if (obj[k]) return String(obj[k]);
-      if (obj.target && typeof obj.target === "object") {
-        for (const k of keys) if (obj.target[k]) return String(obj.target[k]);
-      }
-      if (obj.obj && typeof obj.obj === "object") {
-        for (const k of keys) if (obj.obj[k]) return String(obj.obj[k]);
-      }
-      return null;
-    };
-
-    if (props && typeof props === "object") {
-      let id = fromObj(props);
-      if (id) return id;
-      if (props.text && typeof props.text === "object") {
-        id = fromObj(props.text);
-        if (id) return id;
-      }
-    }
-
-    if (Array.isArray(segments)) {
-      for (const s of segments) {
-        if (!s || typeof s !== "object") continue;
-        let id = fromObj(s);
-        if (id) return id;
-        if (s.text && typeof s.text === "object") {
-          id = fromObj(s.text);
-          if (id) return id;
-        }
-        if (s.obj && typeof s.obj === "object") {
-          for (const k of keys) if (s.obj[k]) return String(s.obj[k]);
-        }
-      }
-    }
-
-    return null;
+    const list = this._collectLinkTargetIdCandidates(segments, props);
+    return list.length ? list[0] : null;
   }
 
   _getRecordNameFromGuid(guid, getRecord, ctx) {
@@ -1124,6 +1166,20 @@ class Plugin extends AppPlugin {
       if (rec) {
         const name = rec.getName?.() || rec.name || rec.title || null;
         if (name && !this._looksLikeId(name)) return { name, collectionName: null };
+      }
+      if (typeof this.data.getAllRecords === "function") {
+        try {
+          const flat = this.data.getAllRecords();
+          if (Array.isArray(flat)) {
+            const hit = flat.find(
+              (r) => r && (String(r.guid) === g || String(r.getGuid?.() || "") === g)
+            );
+            if (hit) {
+              const name = hit.getName?.() || hit.name || hit.title || null;
+              if (name && !this._looksLikeId(name)) return { name, collectionName: null };
+            }
+          }
+        } catch (_) {}
       }
       const getAllCollections = this.data.getAllCollections;
       if (typeof getAllCollections !== "function") return null;
