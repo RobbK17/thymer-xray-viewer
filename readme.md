@@ -1,6 +1,6 @@
 # XRay Viewer
 
-Version: `1.0.7`
+Version: `1.0.8`
 
 XRay Viewer is a Thymer plugin to inspect record structure and duplicate record content safely. It is built for debugging complex line-item payloads (including link buttons) and for creating full record copies with backreferences.
 
@@ -39,17 +39,7 @@ The plugin attempts to resolve link targets across multiple target classes:
 
 This significantly improves display of button-style links where payloads vary by shape.
 
-### 4) Unresolved link diagnostics (debug)
-
-For unresolved `linkbtn` cases, the plugin emits deduplicated console warnings with:
-
-- candidate target IDs
-- candidate view IDs
-- object key paths observed in payload
-
-This helps quickly add support for new payload variants.
-
-### 5) Record copy command
+### 4) Record copy command
 
 Copy active record structure into a new record in the active collection:
 
@@ -64,7 +54,7 @@ Copy active record structure into a new record in the active collection:
 - Command palette: **XRay Viewer: Show record elements**
 - Command palette: **XRay Viewer: Copy record elements**
 
-## Recent fixes and enhancements included in 1.0.7
+## Recent fixes and enhancements included in 1.0.8
 
 - Unified link display resolver pipeline for structure previews
 - GUID candidate extraction with priority ordering and nested payload traversal
@@ -76,6 +66,10 @@ Copy active record structure into a new record in the active collection:
 - View label resolution for collection-view links (`Board`, `Journal`, `Table`, etc.)
 - Technical-node filtering with runtime toggle
 - Token filtering to avoid showing style values like `link-buttons` / `link-icons` as labels
+- Minor refactoring/performance pass:
+  - per-render collection/view resolution context indexes
+  - shared resolver result shape in structure preview path
+  - capped search fallback budget per render
 
 ## Requirements
 

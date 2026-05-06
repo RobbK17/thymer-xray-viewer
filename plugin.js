@@ -1,7 +1,7 @@
-//Xray Viewer - v1.0.7
+//Xray Viewer - v1.0.8
 // Show structure of a record in a panel or create a record with its contents
 
-const XCOPY_VERSION = "1.0.7";
+const XCOPY_VERSION = "1.0.8";
 
 class Plugin extends AppPlugin {
   onLoad() {
@@ -523,13 +523,43 @@ class Plugin extends AppPlugin {
     return x.charAt(0).toUpperCase() + x.slice(1);
   }
 
-  async _resolveViewInfoForLink(segments, props, viewCache) {
+  /** Build per-render indexes used by record/view/plugin resolvers. */
+  _buildCollectionResolutionContext(collections) {
+    const list = Array.isArray(collections) ? collections : [];
+    const byGuid = new Map();
+    const viewById = new Map();
+    const sidebarByGuid = new Map();
+    for (const col of list) {
+      const colGuid = String(col?.getGuid?.() || "");
+      if (colGuid) byGuid.set(colGuid, col);
+      const colName = col?.getName?.() || col?.name || null;
+      const cfg = col?.getConfiguration?.();
+      const views = Array.isArray(cfg?.views) ? cfg.views : [];
+      for (const v of views) {
+        const id = String(v?.id || "");
+        if (!id || viewById.has(id)) continue;
+        const label = v.label || v.name || this._viewTypeLabel(v.type);
+        viewById.set(id, { label: String(label || "View"), collectionName: colName || null });
+      }
+      const sbGuid = String(cfg?.sidebar_action?.guid || "");
+      if (sbGuid && !sidebarByGuid.has(sbGuid)) {
+        const action = String(cfg?.sidebar_action?.action || "");
+        const label = action ? this._viewTypeLabel(action) : "Sidebar";
+        sidebarByGuid.set(sbGuid, { label: String(label), collectionName: colName || null });
+      }
+    }
+    return { collections: list, byGuid, viewById, sidebarByGuid };
+  }
+
+  async _resolveViewInfoForLink(segments, props, viewCache, resolutionCtx) {
     const viewIds = this._extractViewIdCandidates(segments, props);
     const guidCandidates = this._collectLinkTargetIdCandidates(segments, props);
     const idsToTry = [...viewIds, ...guidCandidates.filter((g) => !viewIds.includes(g))];
     if (!idsToTry.length) return null;
     const hint = this._extractCollectionGuidHint(segments, props);
-    const collections = await this.data?.getAllCollections?.();
+    const collections =
+      resolutionCtx?.collections ||
+      (await this.data?.getAllCollections?.());
     if (!Array.isArray(collections) || !collections.length) return null;
 
     let ordered = collections;
@@ -546,6 +576,16 @@ class Plugin extends AppPlugin {
         const cached = viewCache.get(viewId);
         if (cached) return cached;
         continue;
+      }
+      if (resolutionCtx?.viewById?.has(viewId)) {
+        const found = resolutionCtx.viewById.get(viewId);
+        if (viewCache) viewCache.set(viewId, found);
+        return found;
+      }
+      if (resolutionCtx?.sidebarByGuid?.has(viewId)) {
+        const found = resolutionCtx.sidebarByGuid.get(viewId);
+        if (viewCache) viewCache.set(viewId, found);
+        return found;
       }
       let found = null;
       for (const col of ordered) {
@@ -590,23 +630,23 @@ class Plugin extends AppPlugin {
     return info;
   }
 
-  async _resolveBestRecordInfoForLink(segments, props, cache) {
+  async _resolveBestRecordInfoForLink(segments, props, cache, resolutionCtx, searchCtx) {
     const hint = this._extractCollectionGuidHint(segments, props);
     const candidates = this._collectLinkTargetIdCandidates(segments, props);
     for (const cid of candidates) {
       let info = cache?.get(cid);
       if (info === undefined) {
-        info = await this._resolveGuidToRecordInfo(cid, hint);
+        info = await this._resolveGuidToRecordInfo(cid, hint, { resolutionCtx, searchCtx });
         if (cache) cache.set(cid, info);
       } else if ((!info || !info.name || this._looksLikeId(info.name)) && hint) {
-        info = await this._resolveGuidToRecordInfo(cid, hint);
+        info = await this._resolveGuidToRecordInfo(cid, hint, { resolutionCtx, searchCtx });
         if (cache) cache.set(cid, info);
       }
       if (info?.name && !this._looksLikeId(info.name)) {
-        return { info, matchedGuid: cid };
+        return { kind: "record", label: info.name, collectionName: info.collectionName || null, matchedGuid: cid };
       }
     }
-    return { info: null, matchedGuid: candidates[0] || null };
+    return { kind: "unknown", label: null, collectionName: null, matchedGuid: candidates[0] || null };
   }
 
   /** Plain snippet from one segment for previews (never "[object Object]"). */
@@ -663,6 +703,8 @@ class Plugin extends AppPlugin {
     const cache = options.guidCache;
     const viewCache = options.viewCache;
     const pluginCache = options.pluginCache;
+    const resolutionContext = options.resolutionCtx;
+    const searchBudgetContext = options.searchCtx;
     const type = String(lineItem?.type || "").toLowerCase();
     const segments = Array.isArray(lineItem?.segments) ? lineItem.segments : [];
     const props = lineItem?.props && typeof lineItem.props === "object" ? lineItem.props : null;
@@ -679,13 +721,20 @@ class Plugin extends AppPlugin {
       return inline.length > maxLen ? inline.slice(0, maxLen) + "…" : inline;
     }
 
-    const { info, matchedGuid } = await this._resolveBestRecordInfoForLink(segments, props, cache);
-    if (info?.name && !this._looksLikeId(info.name)) {
-      const display = info.collectionName ? `${info.name} (${info.collectionName})` : info.name;
+    const target = await this._resolveBestRecordInfoForLink(
+      segments,
+      props,
+      cache,
+      resolutionContext,
+      searchBudgetContext
+    );
+    const matchedGuid = target?.matchedGuid || null;
+    if (target?.label && !this._looksLikeId(target.label)) {
+      const display = target.collectionName ? `${target.label} (${target.collectionName})` : target.label;
       return display.length > maxLen ? display.slice(0, maxLen) + "…" : display;
     }
 
-    const viewInfo = await this._resolveViewInfoForLink(segments, props, viewCache);
+    const viewInfo = await this._resolveViewInfoForLink(segments, props, viewCache, resolutionContext);
     if (viewInfo?.label && !this._looksLikeId(viewInfo.label)) {
       const display = viewInfo.collectionName ? `${viewInfo.label} (${viewInfo.collectionName})` : viewInfo.label;
       return display.length > maxLen ? display.slice(0, maxLen) + "…" : display;
@@ -834,6 +883,11 @@ class Plugin extends AppPlugin {
       }
     }
     const guidCache = await this._buildGuidRecordInfoCache(linkTargetGuids);
+    const allCollections = await this.data?.getAllCollections?.();
+    // Per-render resolver context: indexes collection metadata once.
+    const resolutionCtx = this._buildCollectionResolutionContext(allCollections);
+    // Limit expensive workspace search fallback calls per render.
+    const searchCtx = { budgetRemaining: 8 };
     const viewCache = new Map();
     const pluginCache = new Map();
 
@@ -842,6 +896,8 @@ class Plugin extends AppPlugin {
         guidCache,
         viewCache,
         pluginCache,
+        resolutionCtx,
+        searchCtx,
         maxPreviewLen: 60,
       });
       return { guid: item.guid, text };
@@ -1491,7 +1547,12 @@ class Plugin extends AppPlugin {
     }
   }
 
-  async _resolveGuidViaSearch(g) {
+  async _resolveGuidViaSearch(g, searchCtx) {
+    if (searchCtx) {
+      if (typeof searchCtx.budgetRemaining !== "number") searchCtx.budgetRemaining = 0;
+      if (searchCtx.budgetRemaining <= 0) return null;
+      searchCtx.budgetRemaining -= 1;
+    }
     const sq = this.data?.searchByQuery;
     if (typeof sq !== "function") return null;
     try {
@@ -1529,9 +1590,11 @@ class Plugin extends AppPlugin {
    * @param {string|null} [collectionHint] - If present, that collection is scanned first (cross-collection links).
    * @returns {Promise<{ name: string, collectionName: string | null } | null>}
    */
-  async _resolveGuidToRecordInfo(guid, collectionHint) {
+  async _resolveGuidToRecordInfo(guid, collectionHint, options) {
     if (!guid || !this.data) return null;
     const g = String(guid);
+    const resolutionCtx = options?.resolutionCtx;
+    const searchCtx = options?.searchCtx;
     try {
       const rec = this.data.getRecord?.(g);
       if (rec) {
@@ -1554,22 +1617,29 @@ class Plugin extends AppPlugin {
       }
       const getAllCollections = this.data.getAllCollections;
       if (typeof getAllCollections !== "function") {
-        const searched = await this._resolveGuidViaSearch(g);
+        const searched = await this._resolveGuidViaSearch(g, searchCtx);
         return searched || null;
       }
-      let collections = await getAllCollections.call(this.data);
+      let collections = Array.isArray(resolutionCtx?.collections)
+        ? resolutionCtx.collections
+        : await getAllCollections.call(this.data);
       if (!Array.isArray(collections)) {
-        const searched = await this._resolveGuidViaSearch(g);
+        const searched = await this._resolveGuidViaSearch(g, searchCtx);
         return searched || null;
       }
 
       const hint = collectionHint && String(collectionHint).trim() !== g ? String(collectionHint).trim() : null;
       if (hint) {
-        collections = [...collections].sort((a, b) => {
-          const ag = String(a?.getGuid?.() || "") === hint ? 0 : 1;
-          const bg = String(b?.getGuid?.() || "") === hint ? 0 : 1;
-          return ag - bg;
-        });
+        if (resolutionCtx?.byGuid?.has(hint)) {
+          const hinted = resolutionCtx.byGuid.get(hint);
+          collections = [hinted, ...collections.filter((c) => c !== hinted)];
+        } else {
+          collections = [...collections].sort((a, b) => {
+            const ag = String(a?.getGuid?.() || "") === hint ? 0 : 1;
+            const bg = String(b?.getGuid?.() || "") === hint ? 0 : 1;
+            return ag - bg;
+          });
+        }
       }
 
       for (const col of collections) {
@@ -1604,7 +1674,7 @@ class Plugin extends AppPlugin {
           };
         }
       }
-      const searched = await this._resolveGuidViaSearch(g);
+      const searched = await this._resolveGuidViaSearch(g, searchCtx);
       return searched || null;
     } catch (_) {
       return null;

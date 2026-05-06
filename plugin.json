@@ -3,7 +3,7 @@
 	"name": "XRay Viewer",
 	"icon": "files",
 	"item_name": "Note",
-	"description": "Inspect record structure and copy record elements (v1.0.7)",
+	"description": "Inspect record structure and copy record elements (v1.0.8)",
 	"show_sidebar_items": true,
 	"show_cmdpal_items": true,
 	"views": [],
@@ -17,7 +17,7 @@
 		"sidebar": false
 	},
 	"custom": {
-		"version": "1.0.7"
+		"version": "1.0.8"
 	},
 	"home": false
 }
